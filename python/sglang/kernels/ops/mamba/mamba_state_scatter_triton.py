@@ -7,14 +7,14 @@ avoiding multiple `index_elementwise_kernel` launches.
 """
 
 import functools
-import os
 
 import torch
 import triton
 import triton.language as tl
 
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
-from sglang.srt.utils.device import get_device_core_count
+from sglang.srt.environ import envs
+from sglang.srt.utils.device import get_device_core_count, is_gfx95_supported
 
 
 def _require_entry_contiguous(
@@ -818,10 +818,8 @@ def fused_conv_window_scatter_multi(
     )
 
 
-_CONV_V3 = os.environ.get("SGLANG_INKLING2_CONV_SCATTER_V3", "0") == "1"
 _CONV_V3_BLOCK = 2048
 _CONV_V3_WARPS = 4
-_CONV_V3_SEEN = set()
 
 
 @triton.jit
@@ -918,9 +916,6 @@ def fused_conv_window_scatter_v3(
     es = pairs[4][0].shape[2] * pairs[4][0].shape[3]
     nch = triton.cdiv(es, _CONV_V3_BLOCK)
     grid = (max(n1, n2), dst0.shape[0], 1 + 2 * nch)
-    if (ek, es) not in _CONV_V3_SEEN:
-        _CONV_V3_SEEN.add((ek, es))
-        print(f"[conv_scatter_v3] active: 6 conv types ({ek} + {es} values per row), block {_CONV_V3_BLOCK}, grid (requests, {dst0.shape[0]}, {1 + 2 * nch})", flush=True)
     _conv_window_scatter_v3_kernel[grid](
         *[src for _, src in pairs],
         *[dst for dst, _ in pairs],
@@ -1007,7 +1002,11 @@ def scatter_conv_windows_after_mtp_verify(
     if mamba_track_indices is not None:
         assert mamba_steps_to_track is not None
     if src_indices_raw is None and _conv_multi_eligible(pairs):
-        if _CONV_V3 and _conv_v3_eligible(pairs):
+        if (
+            envs.SGLANG_INKLING2_CONV_SCATTER_V3.get()
+            and is_gfx95_supported()
+            and _conv_v3_eligible(pairs)
+        ):
             fused_conv_window_scatter_v3(
                 pairs,
                 state_indices_tensor,
